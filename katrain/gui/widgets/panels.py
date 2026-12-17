@@ -192,6 +192,10 @@ class MenuItem(RectangularRippleBehavior, LeftButtonBehavior, BoxLayout, Backgro
         pass
 
 
+class RecentSGFMenuItem(MenuItem):
+    pass
+
+
 class StatsBox(BoxLayout, BackgroundMixin):
     winrate = StringProperty("...")
     score = StringProperty("...")

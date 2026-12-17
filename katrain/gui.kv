@@ -218,6 +218,13 @@
     circles: [black_circle,white_circle]
     mid_circles_container: mid_circles_container
     pass_btn: pass_btn
+    sgf_button: sgf_button
+    AutoSizedRoundedRectangleButton:
+        id: sgf_button
+        text: 'SGF'
+        size_hint: None, 0.5
+        pos_hint: {'center_x': 0.08, 'center_y': 0.5}
+        on_left_release: root.katrain("open-recent-sgf")
     AutoSizedRoundedRectangleButton:
         id: pass_btn
         text: i18n._('pass-button-text')
@@ -752,6 +759,22 @@
         width: self.height
         active: root.default_active
         on_active: if app.gui: app.gui.update_state()
+
+
+<RecentSGFMenuItem>:
+    background_color: Theme.LIGHTER_BACKGROUND_COLOR
+    height: dp(34)
+    font_size: sp(13)
+    canvas.before:
+        Color:
+            rgba: Theme.MENU_ITEM_FONT_COLOR
+        Line:
+            points: self.x,self.y, self.x,self.y+self.height
+        Color:
+            rgba: Theme.MENU_ITEM_SHORTCUT_COLOR
+        Line
+            points: self.x,self.y,self.x+self.width,self.y
+            width: 1
 
 
 <AnalysisMenuItem@MenuItem>:

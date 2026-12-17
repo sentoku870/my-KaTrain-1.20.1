@@ -848,11 +848,15 @@ class LoadSGFPopup(BaseConfigPopup):
     def __init__(self, katrain):
         super().__init__(katrain)
         app = App.get_running_app()
+        load_path = os.path.abspath(
+            os.path.expanduser(app.gui.config("general/sgf_load", "~/Downloads") or "~/Downloads")
+        )
+        save_path = os.path.abspath(os.path.expanduser(app.gui.config("general/sgf_save", ".") or "."))
         self.filesel.favorites = [
-            (os.path.abspath(app.gui.config("general/sgf_load")), "Last Load Dir"),
-            (os.path.abspath(app.gui.config("general/sgf_save")), "Last Save Dir"),
+            (load_path, "Last Load Dir"),
+            (save_path, "Last Save Dir"),
         ]
-        self.filesel.path = os.path.abspath(os.path.expanduser(app.gui.config("general/sgf_load")))
+        self.filesel.path = load_path
         self.filesel.select_string = "Load File"
 
     def on_submit(self):

@@ -117,6 +117,7 @@ from katrain.gui.popups import (
     NewGamePopup,
     SaveSGFPopup,
 )
+from katrain.gui.sgf_manager import SGFManager
 from katrain.gui.sound import play_sound
 from katrain.gui.theme import Theme
 from katrain.gui.widgets.panels import PlayerSetupBlock
@@ -146,6 +147,7 @@ class KaTrainGui(Screen, KaTrainBase):
 
         self.animate_contributing = False
         self.message_queue = Queue()
+        self.sgf_manager = SGFManager(self)
 
         self.last_key_down = None
         self.last_focus_event = 0
@@ -368,7 +370,7 @@ class KaTrainGui(Screen, KaTrainBase):
 
     def __call__(self, message, *args, **kwargs):
         if self.game:
-            if message.endswith("popup"):  # gui code needs to run in main kivy thread.
+            if message.endswith("popup") or message == "open-recent-sgf":  # gui code needs to run in main kivy thread.
                 if self.contributing and "save" not in message and message != "contribute-popup":
                     self.controls.set_status(
                         i18n._("gui-locked").format(action=message), STATUS_INFO, check_level=False
@@ -590,7 +592,7 @@ class KaTrainGui(Screen, KaTrainBase):
         try:
             file = os.path.abspath(file)
             move_tree = KaTrainSGF.parse_file(file)
-        except (ParseError, FileNotFoundError) as e:
+        except (ParseError, OSError) as e:
             self.log(i18n._("Failed to load SGF").format(error=e), OUTPUT_ERROR)
             return
         self._do_new_game(move_tree=move_tree, analyze_fast=fast, sgf_filename=file)
@@ -620,6 +622,9 @@ class KaTrainGui(Screen, KaTrainBase):
             popup_contents.filesel.on_submit = readfile
         self.fileselect_popup.open()
         self.fileselect_popup.content.filesel.ids.list_view._trigger_update()
+
+    def _do_open_recent_sgf(self):
+        self.sgf_manager.open_recent_sgf()
 
     def _do_save_game(self, filename=None):
         filename = filename or self.game.sgf_filename
