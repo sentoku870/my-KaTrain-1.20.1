@@ -212,6 +212,8 @@ class KaTrainGui(Screen, KaTrainBase):
             self.load_sgf_file(sgf_args[0], fast=True, rewind=True)
         else:
             self._do_new_game()
+            if self.play_analyze_mode == MODE_PLAY:
+                self.play_mode.switch_ui_mode()
 
         Clock.schedule_interval(self.handle_animations, 0.1)
         Window.request_keyboard(None, self, "").bind(on_key_down=self._on_keyboard_down, on_key_up=self._on_keyboard_up)
