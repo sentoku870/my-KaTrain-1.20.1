@@ -1096,3 +1096,7 @@ msgid "general:anim_pv_moves"
 msgstr ""
 "Nombre de coups affichés lors de l'animation d'une séquence (0 pour "
 "désactiver)"
+
+#. TODO
+msgid "Info:visits"
+msgstr "Visits: {visits}"

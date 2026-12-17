@@ -218,6 +218,9 @@ msgstr "目差：{score}"
 msgid "Info:winrate"
 msgstr "勝率：{winrate}"
 
+msgid "Info:visits"
+msgstr "探索数：{visits}"
+
 msgid "Info:point loss"
 msgstr "推定損失目数：{points_lost:.1f}"
 

@@ -1142,3 +1142,7 @@ msgstr "Показувати номери ходів на дошці (перем
 msgid "general:anim_pv_moves"
 msgstr ""
 "Скільки ходів показувати під час анімації послідовності (0 — не анімувати)"
+
+#. TODO
+msgid "Info:visits"
+msgstr "Visits: {visits}"

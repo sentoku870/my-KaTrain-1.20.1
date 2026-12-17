@@ -1035,3 +1035,7 @@ msgstr "在棋盘上显示手数（按 'm' 键切换）"
 
 msgid "general:anim_pv_moves"
 msgstr "演示变化时显示的手数（0 表示不演示）"
+
+#. TODO
+msgid "Info:visits"
+msgstr "Visits: {visits}"

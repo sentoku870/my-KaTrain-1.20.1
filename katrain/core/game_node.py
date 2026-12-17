@@ -332,7 +332,10 @@ class GameNode(BaseGoNode["GameNode"]):
                 rules = self.get_property("RU", "Japanese")
                 if isinstance(rules, str):  # else katago dict
                     rules = i18n._(rules.lower())
-                return f"{i18n._('komi')}: {self.komi:.1f}\n{i18n._('ruleset')}: {rules}\n"
+                text = f"{i18n._('komi')}: {self.komi:.1f}\n{i18n._('ruleset')}: {rules}\n"
+                if details and self.analysis_exists:
+                    text += i18n._("Info:visits").format(visits=self.root_visits) + "\n"
+                return text
             return ""
 
         text = i18n._("move").format(number=self.depth) + f": {single_move.player} {single_move.gtp()}\n"
@@ -341,6 +344,8 @@ class GameNode(BaseGoNode["GameNode"]):
             if sgf:
                 text += i18n._("Info:score").format(score=self.format_score(score)) + "\n"
                 text += i18n._("Info:winrate").format(winrate=self.format_winrate()) + "\n"
+            if details:
+                text += i18n._("Info:visits").format(visits=self.root_visits) + "\n"
             if self.parent and self.parent.analysis_exists:
                 previous_top_move = self.parent.candidate_moves[0]
                 if sgf or details:

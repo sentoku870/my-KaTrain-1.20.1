@@ -1126,3 +1126,7 @@ msgstr "Zugnummern auf dem Brett anzeigen (mit 'm' umschalten)"
 msgid "general:anim_pv_moves"
 msgstr ""
 "Anzahl der Züge bei der Animation einer Zugfolge (0 = keine Animation)"
+
+#. TODO
+msgid "Info:visits"
+msgstr "Visits: {visits}"

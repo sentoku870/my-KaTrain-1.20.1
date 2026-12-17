@@ -342,6 +342,9 @@ msgstr "Score: {score}"
 msgid "Info:winrate"
 msgstr "Win rate: {winrate}"
 
+msgid "Info:visits"
+msgstr "Visits: {visits}"
+
 msgid "Info:point loss"
 msgstr "Estimated point loss: {points_lost:.1f}"
 

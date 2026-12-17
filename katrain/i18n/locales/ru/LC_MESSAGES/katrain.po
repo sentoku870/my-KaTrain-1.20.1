@@ -1055,3 +1055,7 @@ msgid "general:anim_pv_moves"
 msgstr ""
 "Сколько ходов показывать при анимации последовательности (0 — не "
 "анимировать)"
+
+#. TODO
+msgid "Info:visits"
+msgstr "Visits: {visits}"
