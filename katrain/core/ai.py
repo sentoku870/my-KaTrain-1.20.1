@@ -33,6 +33,7 @@ from katrain.core.constants import (
     AI_WEIGHTED_ELO,
     ANALYSIS_WAIT_TIMEOUT,
     CALIBRATED_RANK_ELO,
+    HUMAN_POLICY_VISITS,
     OUTPUT_DEBUG,
     OUTPUT_ERROR,
     PRIORITY_EXTRA_AI_QUERY,
@@ -277,10 +278,12 @@ class AIStrategy(ABC):
 
         check_alive never raises for a dead engine (it only reports and returns a bool),
         so its return value is checked here: without it, AI move generation would wait
-        forever and block the whole message loop.
+        forever and block the whole message loop. Wakes immediately on engine result
+        notifications (engine.result_signal) instead of polling.
         """
         deadline = time.monotonic() + timeout
         next_log = time.monotonic() + 1.0
+        signal = getattr(engine, "result_signal", None)
         while not done():
             self.raise_if_discarded(engine, player)
             if not engine.check_alive(exception_if_dead=True, maybe_open_recovery=True):
@@ -288,15 +291,20 @@ class AIStrategy(ABC):
             now = time.monotonic()
             if now > deadline:
                 raise AnalysisTimeoutException(f"analysis for {self.strategy_name} not finished in {timeout:.0f}s")
+            remaining = deadline - now
             if now > next_log:
                 self.game.katrain.log(
-                    f"[{self.strategy_name}] Still waiting for analysis ({deadline - now:.0f}s until timeout)",
+                    f"[{self.strategy_name}] Still waiting for analysis ({remaining:.0f}s until timeout)",
                     OUTPUT_DEBUG,
                 )
                 next_log = now + 1.0
-            time.sleep(0.05)
+            if signal is not None:
+                with signal:
+                    signal.wait(timeout=min(0.5, remaining))
+            else:
+                time.sleep(0.05)
 
-    def request_analysis(self, extra_settings: Dict) -> Optional[Dict]:
+    def request_analysis(self, extra_settings: Dict, include_moves_ownership: bool = False) -> Optional[Dict]:
         """Helper to request additional analysis with custom settings"""
         self.game.katrain.log(
             f"[{self.strategy_name}] Requesting analysis with settings: {extra_settings}", OUTPUT_DEBUG
@@ -323,6 +331,7 @@ class AIStrategy(ABC):
             priority=PRIORITY_EXTRA_AI_QUERY,
             ownership=False,
             extra_settings=extra_settings,
+            include_moves_ownership=include_moves_ownership,
         )
         self.game.katrain.log(f"[{self.strategy_name}] Waiting for analysis to complete...", OUTPUT_DEBUG)
         self._spin_until(engine, self.cn.player, lambda: error or analysis is not None)
@@ -337,6 +346,22 @@ class AIStrategy(ABC):
         engine = self.game.engines[self.cn.next_player]
         self._spin_until(engine, self.cn.next_player, lambda: self.cn.analysis_complete or self.cn.analysis_failed)
         self.game.katrain.log(f"[{self.strategy_name}] Regular analysis completed", OUTPUT_DEBUG)
+
+    def wait_for_policy(self):
+        """Wait only for the raw policy instead of the full search.
+
+        The policy is a raw neural net output that is already present in the first partial
+        result, so policy-based strategies can move as soon as it arrives while the search
+        continues in the background for teaching feedback and the move tree.
+        """
+        self.game.katrain.log(f"[{self.strategy_name}] Waiting for policy data...", OUTPUT_DEBUG)
+        engine = self.game.engines[self.cn.next_player]
+        self._spin_until(
+            engine,
+            self.cn.next_player,
+            lambda: self.cn.policy is not None or self.cn.analysis_complete or self.cn.analysis_failed,
+        )
+        self.game.katrain.log(f"[{self.strategy_name}] Policy data available", OUTPUT_DEBUG)
 
     def should_play_top_move(self, policy_moves, top_5_pass, override=0.0, overridetwo=1.0):
         """Check if we should play the top policy move, regardless of strategy"""
@@ -633,6 +658,10 @@ class ScoreLossStrategy(AIStrategy):
 class OwnershipBaseStrategy(AIStrategy):
     """Base class for ownership-based strategies"""
 
+    # These strategies consume per-move ownership (movesOwnership) from the analysis
+    # of the position they move in, so game.play() requests it for them.
+    NEEDS_MOVE_OWNERSHIP = True
+
     def settledness(self, d, player_sign, player):
         """Calculate settledness for Simple Ownership strategy"""
         ownership_sum = sum([abs(o) for o in d["ownership"] if player_sign * o > 0])
@@ -701,12 +730,46 @@ class OwnershipBaseStrategy(AIStrategy):
 
         return result
 
+    def candidate_moves_with_ownership(self):
+        """Move candidates including per-move ownership, requesting it separately if needed.
+
+        Game analysis and batch queries no longer always ask KataGo for per-move
+        ownership, so when the node's own analysis does not carry it, run one
+        dedicated query for this position that does. The returned dicts get the
+        same derived fields (pointsLost/winrateLost) as GameNode.candidate_moves.
+        """
+        candidate_moves = self.cn.candidate_moves
+        if not candidate_moves or any("ownership" in d for d in candidate_moves):
+            return candidate_moves
+        self.game.katrain.log(
+            f"[{self.strategy_name}] Node analysis has no per-move ownership, requesting a dedicated query",
+            OUTPUT_DEBUG,
+        )
+        analysis = self.request_analysis({}, include_moves_ownership=True)
+        if not analysis or not analysis.get("moveInfos"):
+            return []
+        root_info = analysis.get("rootInfo") or {}
+        root_score = root_info.get("scoreLead", 0)
+        root_winrate = root_info.get("winrate", 0.5)
+        sign = self.cn.player_sign(self.cn.next_player)
+        return sorted(
+            [
+                {
+                    "pointsLost": sign * (root_score - d.get("scoreLead", root_score)),
+                    "winrateLost": sign * (root_winrate - d.get("winrate", root_winrate)),
+                    **d,
+                }
+                for d in analysis["moveInfos"]
+            ],
+            key=lambda d: d.get("order", 0),
+        )
+
     def get_moves_with_settledness(self):
         """Get moves with ownership and settledness information"""
         self.game.katrain.log(f"[{self.strategy_name}] Getting moves with settledness information", OUTPUT_DEBUG)
 
         next_player_sign = self.cn.player_sign(self.cn.next_player)
-        candidate_moves = self.cn.candidate_moves
+        candidate_moves = self.candidate_moves_with_ownership()
 
         self.game.katrain.log(f"[{self.strategy_name}] Processing {len(candidate_moves)} candidate moves", OUTPUT_DEBUG)
         self.game.katrain.log(
@@ -985,7 +1048,7 @@ class PolicyStrategy(AIStrategy):
 
     def generate_move(self) -> Tuple[Move, str]:
         self.game.katrain.log("[PolicyStrategy] Starting move generation", OUTPUT_DEBUG)
-        self.wait_for_analysis()
+        self.wait_for_policy()
 
         # Ensure policy is available
         if not self.cn.policy:
@@ -1048,7 +1111,7 @@ class WeightedStrategy(AIStrategy):
 
     def generate_move(self) -> Tuple[Move, str]:
         self.game.katrain.log("[WeightedStrategy] Starting move generation", OUTPUT_DEBUG)
-        self.wait_for_analysis()
+        self.wait_for_policy()
 
         # Ensure policy is available
         if not self.cn.policy:
@@ -1265,7 +1328,7 @@ class PickBasedStrategy(AIStrategy):
 
     def generate_move(self) -> Tuple[Move, str]:
         self.game.katrain.log(f"[{self.strategy_name}] Starting move generation", OUTPUT_DEBUG)
-        self.wait_for_analysis()
+        self.wait_for_policy()
 
         # Ensure policy is available
         if not self.cn.policy:
@@ -1659,6 +1722,10 @@ class HumanStyleStrategy(AIStrategy):
             priority=PRIORITY_EXTRA_AI_QUERY,
             include_policy=True,
             extra_settings=override_settings,
+            # humanPolicy is a raw human-model output available immediately; only a
+            # handful of visits are needed, so skip full search and ownership data.
+            visits=HUMAN_POLICY_VISITS,
+            ownership=False,
         )
         self.game.katrain.log("[HumanStyleStrategy] Analysis request sent, waiting for results", OUTPUT_DEBUG)
 

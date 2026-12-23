@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Union
 from pysgf import BaseGoGame, Move
 
 from katrain.core.constants import (
+    AI_PLAY_REPORT_DT,
+    BATCH_MIN_TURNS,
     OUTPUT_DEBUG,
     OUTPUT_ERROR,
     OUTPUT_EXTRA_DEBUG,
@@ -22,6 +24,7 @@ from katrain.core.constants import (
     PRIORITY_GAME_ANALYSIS,
     PRIORITY_SWEEP,
     PROGRAM_NAME,
+    REPORT_DT,
     SGF_INTERNAL_COMMENTS_MARKER,
     STATUS_ANALYSIS,
     STATUS_ERROR,
@@ -462,11 +465,115 @@ class Game(BaseGame):
         ).start()  # return faster, but bypass Kivy Clock
 
     def analyze_all_nodes(self, priority=PRIORITY_GAME_ANALYSIS, analyze_fast=False, even_if_present=True):
+        nodes = []
         for node in self.root.nodes_in_tree:
             # forced, or not present, or something went wrong in loading
             if even_if_present or not node.analysis_from_sgf or not node.load_analysis():
+                nodes.append(node)
+        self._batch_analyze(nodes, priority=priority, analyze_fast=analyze_fast, clear_first=True)
+
+    @staticmethod
+    def _cover_lines(nodes):
+        """Partition analysis nodes into (path, covered nodes) lines for batched queries.
+
+        Each line takes the root-to-node path of a deepest remaining node, which covers
+        every remaining node on that path; trees with branches simply need more lines.
+        Nodes without moves share the turn of the previous node on the path and are
+        fanned out by the engine when the result arrives.
+        """
+        remaining = list(nodes)
+        lines = []
+        while remaining:
+            end = max(remaining, key=lambda n: n.depth)
+            path = end.nodes_from_root
+            path_ids = {id(n) for n in path}
+            covered = [n for n in remaining if id(n) in path_ids]
+            covered_ids = {id(n) for n in covered}
+            remaining = [n for n in remaining if id(n) not in covered_ids]
+            if covered:  # always non-empty: at least the end node itself
+                lines.append((path, covered))
+        return lines
+
+    def _batch_analyze(
+        self,
+        nodes,
+        priority=PRIORITY_GAME_ANALYSIS,
+        visits=None,
+        analyze_fast=False,
+        time_limit=True,
+        clear_first=False,
+        report_every=REPORT_DT,
+        engine=None,  # fixed engine for all nodes (analyze_extra 'game' mode), else per-node
+    ):
+        """Analyze many nodes at once, batching each game line into one multi-turn query.
+
+        Falls back to plain per-node queries for engines without batch support, for
+        very short lines and when the user disabled batching via engine config.
+        """
+        if not nodes:
+            return
+        if clear_first:
+            for node in nodes:
                 node.clear_analysis()
-                node.analyze(self.engines[node.next_player], priority=priority, analyze_fast=analyze_fast)
+        for node in nodes:
+            node.analysis["failed"] = False  # a new request decides the outcome of this node
+
+        groups = {} if engine is None else {engine: nodes}
+        if engine is None:
+            for node in nodes:
+                groups.setdefault(self.engines[node.next_player], []).append(node)
+        for group_engine, engine_nodes in groups.items():
+            batch_request = getattr(group_engine, "request_batch_analysis", None)
+            if batch_request is None or group_engine.config.get("disable_batch_analysis"):
+                for node in engine_nodes:
+                    node.analyze(
+                        group_engine,
+                        priority=priority,
+                        visits=visits,
+                        analyze_fast=analyze_fast,
+                        time_limit=time_limit,
+                        report_every=report_every,
+                    )
+                continue
+            for path, covered in self._cover_lines(engine_nodes):
+                if len(covered) < BATCH_MIN_TURNS:
+                    for node in covered:
+                        node.analyze(
+                            group_engine,
+                            priority=priority,
+                            visits=visits,
+                            analyze_fast=analyze_fast,
+                            time_limit=time_limit,
+                            report_every=report_every,
+                        )
+                    continue
+                callbacks = {
+                    node: (
+                        lambda result, partial, _node=node: _node.set_analysis(result, partial_result=partial),
+                        lambda error_json, _node=node: _node.set_analysis_error(error_json),
+                    )
+                    for node in covered
+                }
+                batch_request(
+                    path,
+                    covered,
+                    callbacks,
+                    visits=visits,
+                    analyze_fast=analyze_fast,
+                    time_limit=time_limit,
+                    priority=priority,
+                    report_every=report_every,
+                )
+
+    def _needs_move_ownership(self, player):
+        """Whether the AI strategy for this player consumes per-move ownership data."""
+        from katrain.core.ai import STRATEGY_REGISTRY  # local import to avoid a cycle
+
+        info = self.katrain.players_info.get(player)
+        if not info or not info.ai:
+            return False
+        strategy_class = STRATEGY_REGISTRY.get(info.strategy)
+        return bool(strategy_class and getattr(strategy_class, "NEEDS_MOVE_OWNERSHIP", False))
 
     def set_current_node(self, node):
         if self.insert_mode:
@@ -558,11 +665,21 @@ class Game(BaseGame):
         if played_node is None:
             return None
         if analyze:
+            engine = self.engines[played_node.next_player]
             if self.region_of_interest:
-                played_node.analyze(self.engines[played_node.next_player], analyze_fast=True)
-                played_node.analyze(self.engines[played_node.next_player], region_of_interest=self.region_of_interest)
+                played_node.analyze(engine, analyze_fast=True)
+                played_node.analyze(engine, region_of_interest=self.region_of_interest)
             else:
-                played_node.analyze(self.engines[played_node.next_player])
+                next_player_info = self.katrain.players_info.get(played_node.next_player)
+                # Policy-based AI strategies can act on the first partial result: ask for those quickly.
+                # Ownership-based strategies need per-move ownership data from this query.
+                report_every = AI_PLAY_REPORT_DT if getattr(next_player_info, "ai", False) else REPORT_DT
+                include_moves_ownership = self._needs_move_ownership(played_node.next_player)
+                played_node.analyze(
+                    engine,
+                    report_every=report_every,
+                    include_moves_ownership=include_moves_ownership,
+                )
         return played_node
 
     def set_region_of_interest(self, region_of_interest):
@@ -624,13 +741,22 @@ class Game(BaseGame):
             else:
                 min_visits = min(node.analysis_visits_requested for node in nodes)
                 visits = min_visits + engine.config["max_visits"]
+            selected = []
             for node in nodes:
                 max_point_loss = max(c.points_lost or 0 for c in [node] + node.children)
                 if only_mistakes and max_point_loss <= threshold:
                     continue
                 if move_range and (node.depth - 1 not in range(move_range[0], move_range[1] + 1)):
                     continue
-                node.analyze(engine, visits=visits, priority=-1_000_000, time_limit=False, report_every=None)
+                selected.append(node)
+            self._batch_analyze(
+                selected,
+                priority=-1_000_000,
+                visits=visits,
+                time_limit=False,
+                report_every=None,
+                engine=engine,
+            )
             if not move_range:
                 self.katrain.controls.set_status(i18n._("game re-analysis").format(visits=visits), STATUS_ANALYSIS)
             else:

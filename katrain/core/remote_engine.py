@@ -22,9 +22,11 @@ from katrain.core.constants import (
     OUTPUT_ERROR,
     OUTPUT_EXTRA_DEBUG,
     OUTPUT_INFO,
+    PONDERING_MAX_VISITS,
+    PONDERING_REPORT_DT,
     STATUS_INFO,
 )
-from katrain.core.engine import BaseEngine, KataGoEngine, resolve_engine_backend
+from katrain.core.engine import BaseEngine, KataGoEngine, _QueryRegistration, resolve_engine_backend
 from katrain.core.lang import i18n
 from katrain.core.utils import json_truncate_arrays
 
@@ -55,6 +57,8 @@ class RemoteKataGoEngine(KataGoEngine):
         self.query_generation = 0
         self.override_settings = {"reportAnalysisWinratesAs": "BLACK"}
         self.write_queue = queue.Queue()
+        # Signalled whenever a result/error/termination arrives or the query state is reset.
+        self.result_signal = threading.Condition()
         # Reentrant because the writer calls helpers that reacquire it.
         self.thread_lock = threading.RLock()
         self.shell = False
@@ -221,7 +225,29 @@ class RemoteKataGoEngine(KataGoEngine):
     def _resend_outstanding(self):
         """Resume queries that are still registered."""
         with self.thread_lock:
-            payloads = [json.dumps(self.sent_payloads[qid]) for qid in self.queries if qid in self.sent_payloads]
+            payloads = []
+            for qid in self.queries:
+                payload = self.sent_payloads.get(qid)
+                if payload is None:
+                    continue
+                registration = self.queries[qid]
+                if isinstance(registration, _QueryRegistration) and set(registration.turns) != set(
+                    payload.get("analyzeTurns") or []
+                ):
+                    # Some turns of a batched query already finished before the disconnect:
+                    # resume only the outstanding ones.
+                    outstanding = sorted(registration.turns)
+                    priorities = payload.get("priorities")
+                    if priorities is not None:
+                        priority_by_turn = dict(zip(payload.get("analyzeTurns") or [], priorities))
+                        payload = {
+                            **payload,
+                            "analyzeTurns": outstanding,
+                            "priorities": [priority_by_turn.get(t, payload.get("priority", 0)) for t in outstanding],
+                        }
+                    else:
+                        payload = {**payload, "analyzeTurns": outstanding}
+                payloads.append(json.dumps(payload))
         if not payloads:
             return
         self.katrain.log(
@@ -239,6 +265,7 @@ class RemoteKataGoEngine(KataGoEngine):
             except Exception as e:
                 self.katrain.log(f"Failed to re-send query after reconnect: {e}", OUTPUT_ERROR)
                 return
+        self._signal_results()
 
     def _set_status(self, message):
         try:
@@ -274,7 +301,8 @@ class RemoteKataGoEngine(KataGoEngine):
             with self.thread_lock:
                 if not self.queries:
                     return
-            time.sleep(0.1)
+            with self.result_signal:
+                self.result_signal.wait(timeout=0.5)
 
     def _report_dead(self, os_error, allow_popup):
         """Report a disconnection once."""
@@ -309,16 +337,20 @@ class RemoteKataGoEngine(KataGoEngine):
         ws = self.ws
         while ws is not None and not self._closing and conn_id == self._conn_id:
             try:
-                query, callback, error_callback, next_move, node, generation = self.write_queue.get(
-                    block=True,
-                    timeout=0.1,
+                query, callback, error_callback, next_move, node, generation, turn_registrations = (
+                    self.write_queue.get(
+                        block=True,
+                        timeout=0.1,
+                    )
                 )
             except queue.Empty:
                 continue
             payload = tag = None
             with self.thread_lock:  # bookkeeping only -- the blocking send happens outside the lock
                 if self._closing or conn_id != self._conn_id:
-                    self.write_queue.put((query, callback, error_callback, next_move, node, generation))
+                    self.write_queue.put(
+                        (query, callback, error_callback, next_move, node, generation, turn_registrations)
+                    )
                     return
                 if generation != self.query_generation:
                     continue
@@ -337,9 +369,7 @@ class RemoteKataGoEngine(KataGoEngine):
                     }
                     if differences:
                         self.stop_pondering()
-                        query["maxVisits"] = 10_000_000
-                        from katrain.core.constants import PONDERING_REPORT_DT
-
+                        query["maxVisits"] = PONDERING_MAX_VISITS
                         query["reportDuringSearchEvery"] = PONDERING_REPORT_DT
                         self.ponder_query = query
                     else:
@@ -348,13 +378,14 @@ class RemoteKataGoEngine(KataGoEngine):
                 if send:
                     terminate = query.get("action") == "terminate"
                     if not terminate:
-                        self.queries[query["id"]] = (
-                            callback,
-                            error_callback,
-                            time.time(),
-                            next_move,
-                            node,
-                        )
+                        analyze_turns = query.get("analyzeTurns") or [len(query.get("moves", []))]
+                        if turn_registrations is not None:
+                            registration = _QueryRegistration.for_turns(turn_registrations)
+                        else:
+                            registration = _QueryRegistration.for_query(
+                                callback, error_callback, time.time(), next_move, node, analyze_turns
+                            )
+                        self.queries[query["id"]] = registration
                         self.sent_payloads[query["id"]] = query
                     tag = "ponder " if ponder else ("terminate " if terminate else "")
                     payload = json.dumps(query)
@@ -448,16 +479,14 @@ class RemoteKataGoEngine(KataGoEngine):
 
             query_id = analysis["id"]
             with self.thread_lock:
-                query = self.queries.get(query_id)
-            if query is None:
+                registration = self.queries.get(query_id)
+            if registration is None:
                 if analysis.get("action") != "terminate":
                     self.katrain.log(
                         f"Query result {query_id} discarded -- recent new game or node reset?",
                         OUTPUT_DEBUG,
                     )
                 return
-
-            callback, error_callback, start_time, next_move, _ = query
 
             if "warning" in analysis:
                 warning_text = str(analysis.get("warning"))
@@ -471,12 +500,16 @@ class RemoteKataGoEngine(KataGoEngine):
                     pass
 
             if "error" in analysis:
+                # Query-level error: no results will arrive for any turn of this query.
                 with self.thread_lock:
                     self.queries.pop(query_id, None)
                     self.sent_payloads.pop(query_id, None)
-                if error_callback:
-                    error_callback(analysis)
-                elif not (next_move and "Illegal move" in analysis["error"]):
+                regs = list(registration.all_registrations())
+                if any(r[1] for r in regs):
+                    for callback, error_callback, start_time, next_move, node in regs:
+                        if error_callback:
+                            error_callback(analysis)
+                elif not (regs and any(r[3] for r in regs) and "Illegal move" in analysis["error"]):
                     self.katrain.log(
                         f"{analysis} received from remote KataGo",
                         OUTPUT_ERROR,
@@ -488,30 +521,54 @@ class RemoteKataGoEngine(KataGoEngine):
                 )
             else:
                 partial_result = analysis.get("isDuringSearch", False)
-                if not partial_result:
-                    with self.thread_lock:
-                        self.queries.pop(query_id, None)
-                        self.sent_payloads.pop(query_id, None)
-                time_taken = time.time() - start_time
-                results_exist = not analysis.get("noResults", False)
-                self.katrain.log(
-                    f"[{time_taken:.1f}][{query_id}][{'....' if partial_result else 'done'}] "
-                    f"KataGo analysis received: {len(analysis.get('moveInfos', []))} "
-                    f"candidate moves, "
-                    f"{analysis['rootInfo']['visits'] if results_exist else 'n/a'} visits",
-                    OUTPUT_DEBUG,
-                )
-                self.katrain.log(json_truncate_arrays(analysis), OUTPUT_EXTRA_DEBUG)
-                try:
-                    if callback and results_exist:
-                        callback(analysis, partial_result)
-                except Exception as e:
+                turn = registration.resolve_turn(analysis.get("turnNumber"))
+                with self.thread_lock:
+                    if turn is None or turn not in registration.turns:
+                        regs = None
+                    elif partial_result:
+                        regs = registration.turns.get(turn)
+                    else:
+                        regs = registration.pop_turn(turn)
+                        if registration.done:
+                            self.queries.pop(query_id, None)
+                            self.sent_payloads.pop(query_id, None)
+                if regs is None:
                     self.katrain.log(
-                        f"Error in engine callback for query {query_id}: {e}",
-                        OUTPUT_ERROR,
+                        f"Query result {query_id} turn {turn} discarded -- already terminated or finished?",
+                        OUTPUT_DEBUG,
                     )
-                    traceback.print_exc()
+                else:
+                    time_taken = time.time() - (regs[0][2] if regs else time.time())
+                    results_exist = not analysis.get("noResults", False)
+                    self.katrain.log(
+                        f"[{time_taken:.1f}][{query_id}:{turn}][{'....' if partial_result else 'done'}] "
+                        f"KataGo analysis received: {len(analysis.get('moveInfos', []))} "
+                        f"candidate moves, "
+                        f"{analysis['rootInfo']['visits'] if results_exist else 'n/a'} visits",
+                        OUTPUT_DEBUG,
+                    )
+                    self.katrain.log(json_truncate_arrays(analysis), OUTPUT_EXTRA_DEBUG)
+                    for callback, error_callback, start_time, next_move, node in regs:
+                        try:
+                            if callback and results_exist:
+                                callback(analysis, partial_result)
+                            elif not results_exist and not partial_result:
+                                # Final response without results: nothing else will arrive for this turn.
+                                if error_callback:
+                                    error_callback({**analysis, "error": "noResults"})
+                                else:
+                                    self.katrain.log(
+                                        f"Query {query_id} turn {turn} finished with noResults",
+                                        OUTPUT_ERROR,
+                                    )
+                        except Exception as e:
+                            self.katrain.log(
+                                f"Error in engine callback for query {query_id}: {e}",
+                                OUTPUT_ERROR,
+                            )
+                            traceback.print_exc()
 
+            self._signal_results()
             if getattr(self.katrain, "update_state", None):
                 self.katrain.update_state()
         except Exception as e:
