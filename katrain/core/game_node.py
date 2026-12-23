@@ -202,6 +202,7 @@ class GameNode(BaseGoNode["GameNode"]):
         find_alternatives=False,
         region_of_interest=None,
         report_every=REPORT_DT,
+        include_moves_ownership=False,
     ):
         self.analysis["failed"] = False  # a new request decides the outcome of this node
         engine.request_analysis(
@@ -226,6 +227,7 @@ class GameNode(BaseGoNode["GameNode"]):
             find_alternatives=find_alternatives,
             region_of_interest=region_of_interest,
             report_every=report_every,
+            include_moves_ownership=include_moves_ownership,
         )
 
     def set_analysis_error(self, error_json):

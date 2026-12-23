@@ -277,6 +277,11 @@ TOP_MOVE_OPTIONS = [
 ]
 REPORT_DT = 1
 PONDERING_REPORT_DT = 0.25
+AI_PLAY_REPORT_DT = 0.2  # first partial result (with policy) for AI move generation
+HUMAN_POLICY_VISITS = 10  # humanPolicy is a raw net output; a handful of visits is plenty
+PONDERING_MAX_VISITS = 10_000_000  # effectively unlimited: pondering ends via terminate
+BATCH_REPORT_DT = REPORT_DT  # partial reports for batched game analysis
+BATCH_MIN_TURNS = 3  # below this, per-node queries are not worth the batching logic
 
 SGF_INTERNAL_COMMENTS_MARKER = "\u3164\u200b"
 SGF_SEPARATOR_MARKER = "\u3164\u3164"
