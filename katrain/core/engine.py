@@ -208,11 +208,15 @@ class KataGoEngine(BaseEngine):
             self.ponder_query = None
             self.queries.clear()
 
-    def terminate_queries(self, only_for_node=None):
+    def terminate_queries(self, only_for_node=None, notify_error=False):
         with self.thread_lock:
-            for query_id, (_, _, _, _, node) in list(self.queries.items()):
-                if only_for_node is None or only_for_node is node:
-                    self.terminate_query(query_id)
+            query_ids = [
+                query_id
+                for query_id, (_, _, _, _, node) in list(self.queries.items())
+                if only_for_node is None or only_for_node is node
+            ]
+        for query_id in query_ids:
+            self.terminate_query(query_id, notify_error=notify_error)
 
     def stop_pondering(self):
         with self.thread_lock:
@@ -221,14 +225,37 @@ class KataGoEngine(BaseEngine):
         if pq:
             self.terminate_query(pq["id"], ignore_further_results=False)
 
-    def terminate_query(self, query_id, ignore_further_results=True):
+    def terminate_query(self, query_id, ignore_further_results=True, notify_error=False):
         self.katrain.log(f"Terminating query {query_id}", OUTPUT_DEBUG)
 
         if query_id is not None:
             self.send_query({"action": "terminate", "terminateId": query_id}, None, None)
             if ignore_further_results:
                 with self.thread_lock:
-                    self.queries.pop(query_id, None)
+                    query = self.queries.pop(query_id, None)
+                # Notify waiters outside the lock, as the read thread does, so they do not wait forever.
+                if notify_error and query and query[1]:
+                    try:
+                        query[1]({"error": "terminated"})
+                    except Exception as e:
+                        self.katrain.log(f"Error in engine callback for query {query_id}: {e}", OUTPUT_ERROR)
+                        traceback.print_exc()
+
+    def _fail_outstanding_queries(self, reason):
+        """Notify all outstanding queries that no results will ever arrive (e.g. engine death)."""
+        with self.thread_lock:
+            entries = list(self.queries.items())
+            self.queries.clear()
+        for query_id, query in entries:
+            error_callback = query[1]
+            if error_callback:
+                try:
+                    error_callback({"error": reason})
+                except Exception as e:
+                    self.katrain.log(f"Error in engine callback for query {query_id}: {e}", OUTPUT_ERROR)
+                    traceback.print_exc()
+            else:
+                self.katrain.log(f"Query {query_id} abandoned: {reason}", OUTPUT_DEBUG)
 
     def restart(self):
         with self.thread_lock:
@@ -241,6 +268,9 @@ class KataGoEngine(BaseEngine):
     def check_alive(self, os_error="", exception_if_dead=False, maybe_open_recovery=False):
         process = self.katago_process  # snapshot: another thread may clear it
         ok = process is not None and process.poll() is None
+        if not ok:
+            # No further results will arrive -- make sure all waiters hear about it.
+            self._fail_outstanding_queries(f"engine died {os_error}".strip())
         if not ok and exception_if_dead:
             if process:
                 code = process.poll()
@@ -372,8 +402,15 @@ class KataGoEngine(BaseEngine):
                     )
                     self.katrain.log(json_truncate_arrays(analysis), OUTPUT_EXTRA_DEBUG)
                     try:
-                        if callback and results_exist:
-                            callback(analysis, partial_result)
+                        if results_exist:
+                            if callback:
+                                callback(analysis, partial_result)
+                        elif not partial_result:
+                            # Final response without results: nothing else will arrive for this query.
+                            if error_callback:
+                                error_callback({**analysis, "error": "noResults"})
+                            else:
+                                self.katrain.log(f"Query {query_id} finished with noResults", OUTPUT_ERROR)
                     except Exception as e:
                         self.katrain.log(f"Error in engine callback for query {query_id}: {e}", OUTPUT_ERROR)
                         traceback.print_exc()
@@ -459,8 +496,12 @@ class KataGoEngine(BaseEngine):
         moves = [m for node in nodes for m in node.moves]
         initial_stones = [m for node in nodes for m in node.placements]
         clear_placements = [m for node in nodes for m in node.clear_placements]
-        if clear_placements:  # TODO: support these
-            self.katrain.log(f"Not analyzing node {analysis_node} as there are AE commands in the path", OUTPUT_DEBUG)
+        if clear_placements:  # TODO: support these (reconstruct the position as initialStones)
+            error_msg = f"Not analyzing node {analysis_node} as there are AE commands in the path"
+            if error_callback:
+                error_callback({"error": error_msg})
+            else:
+                self.katrain.log(error_msg, OUTPUT_ERROR)
             return
 
         if next_move:

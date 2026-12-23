@@ -107,7 +107,14 @@ class GameNode(BaseGoNode["GameNode"]):
 
     def clear_analysis(self):
         self.analysis_visits_requested = 0
-        self.analysis = {"moves": {}, "root": None, "ownership": None, "policy": None, "completed": False}
+        self.analysis = {
+            "moves": {},
+            "root": None,
+            "ownership": None,
+            "policy": None,
+            "completed": False,
+            "failed": False,
+        }
 
     def sgf_properties(
         self,
@@ -196,10 +203,19 @@ class GameNode(BaseGoNode["GameNode"]):
         region_of_interest=None,
         report_every=REPORT_DT,
     ):
+        self.analysis["failed"] = False  # a new request decides the outcome of this node
         engine.request_analysis(
             self,
             callback=lambda result, partial_result: self.set_analysis(
                 result, refine_move, find_alternatives, region_of_interest, partial_result
+            ),
+            # Auxiliary queries (refine probes, alternatives, ROI/ponder) may error as part of
+            # normal operation (e.g. illegal move probes during a sweep) -- only errors of the
+            # node's own analysis may terminate it, or AI/teaching waiters exit on stale state.
+            error_callback=(
+                None
+                if refine_move or find_alternatives or region_of_interest
+                else lambda error_json: self.set_analysis_error(error_json)
             ),
             priority=priority,
             visits=visits,
@@ -211,6 +227,19 @@ class GameNode(BaseGoNode["GameNode"]):
             region_of_interest=region_of_interest,
             report_every=report_every,
         )
+
+    def set_analysis_error(self, error_json):
+        """Mark the analysis as terminally failed so waiters do not wait forever.
+
+        Called when the engine reports an error, noResults, a termination, or refuses
+        (e.g. AE positions) -- no further results will arrive for this query.
+        """
+        if isinstance(error_json, dict):
+            error_msg = error_json.get("error", str(error_json))
+        else:
+            error_msg = str(error_json)
+        self.analysis["failed"] = True
+        self.analysis["error"] = error_msg
 
     def update_move_analysis(self, move_analysis, move_gtp):
         cur = self.analysis["moves"].get(move_gtp)
@@ -280,6 +309,10 @@ class GameNode(BaseGoNode["GameNode"]):
     @property
     def analysis_complete(self):
         return self.analysis["completed"] and self.analysis["root"] is not None
+
+    @property
+    def analysis_failed(self):
+        return self.analysis.get("failed", False)
 
     @property
     def root_visits(self):

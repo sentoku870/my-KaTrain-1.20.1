@@ -31,6 +31,7 @@ from katrain.core.constants import (
     AI_TERRITORY_ELO_GRID,
     AI_WEIGHTED,
     AI_WEIGHTED_ELO,
+    ANALYSIS_WAIT_TIMEOUT,
     CALIBRATED_RANK_ELO,
     OUTPUT_DEBUG,
     OUTPUT_ERROR,
@@ -238,6 +239,14 @@ class AnalysisDiscardedException(Exception):
     """The analysis a strategy was waiting for was thrown away, so there is nothing left to wait for."""
 
 
+class EngineDiedException(AnalysisDiscardedException):
+    """The engine died while a strategy was waiting for analysis results."""
+
+
+class AnalysisTimeoutException(AnalysisDiscardedException):
+    """Analysis results did not arrive within a reasonable time."""
+
+
 class AIStrategy(ABC):
     """Base strategy class for AI move generation"""
 
@@ -262,6 +271,30 @@ class AIStrategy(ABC):
             raise AnalysisDiscardedException(
                 f"analysis for {self.strategy_name} discarded by a new game or an engine restart"
             )
+
+    def _spin_until(self, engine, player, done, timeout=ANALYSIS_WAIT_TIMEOUT):
+        """Wait for done() while aborting on discarded queries, engine death, or a timeout.
+
+        check_alive never raises for a dead engine (it only reports and returns a bool),
+        so its return value is checked here: without it, AI move generation would wait
+        forever and block the whole message loop.
+        """
+        deadline = time.monotonic() + timeout
+        next_log = time.monotonic() + 1.0
+        while not done():
+            self.raise_if_discarded(engine, player)
+            if not engine.check_alive(exception_if_dead=True, maybe_open_recovery=True):
+                raise EngineDiedException(f"engine for {player} died while waiting for analysis")
+            now = time.monotonic()
+            if now > deadline:
+                raise AnalysisTimeoutException(f"analysis for {self.strategy_name} not finished in {timeout:.0f}s")
+            if now > next_log:
+                self.game.katrain.log(
+                    f"[{self.strategy_name}] Still waiting for analysis ({deadline - now:.0f}s until timeout)",
+                    OUTPUT_DEBUG,
+                )
+                next_log = now + 1.0
+            time.sleep(0.05)
 
     def request_analysis(self, extra_settings: Dict) -> Optional[Dict]:
         """Helper to request additional analysis with custom settings"""
@@ -292,25 +325,17 @@ class AIStrategy(ABC):
             extra_settings=extra_settings,
         )
         self.game.katrain.log(f"[{self.strategy_name}] Waiting for analysis to complete...", OUTPUT_DEBUG)
-        while True:
-            self.raise_if_discarded(engine, self.cn.player)
-            if error or analysis:
-                break
-            time.sleep(0.01)
-            engine.check_alive(exception_if_dead=True)
+        self._spin_until(engine, self.cn.player, lambda: error or analysis is not None)
 
         if analysis:
             self.game.katrain.log(f"[{self.strategy_name}] Analysis completed successfully", OUTPUT_DEBUG)
         return analysis
 
     def wait_for_analysis(self):
-        """Wait for the analysis to complete"""
+        """Wait for the analysis to complete, or fail terminally (error/noResults/terminated)."""
         self.game.katrain.log(f"[{self.strategy_name}] Waiting for regular analysis to complete...", OUTPUT_DEBUG)
         engine = self.game.engines[self.cn.next_player]
-        while not self.cn.analysis_complete:
-            self.raise_if_discarded(engine, self.cn.next_player)
-            time.sleep(0.01)
-            engine.check_alive(exception_if_dead=True)
+        self._spin_until(engine, self.cn.next_player, lambda: self.cn.analysis_complete or self.cn.analysis_failed)
         self.game.katrain.log(f"[{self.strategy_name}] Regular analysis completed", OUTPUT_DEBUG)
 
     def should_play_top_move(self, policy_moves, top_5_pass, override=0.0, overridetwo=1.0):
@@ -1637,19 +1662,8 @@ class HumanStyleStrategy(AIStrategy):
         )
         self.game.katrain.log("[HumanStyleStrategy] Analysis request sent, waiting for results", OUTPUT_DEBUG)
 
-        # Wait for analysis to complete
-        wait_count = 0
-        while True:
-            self.raise_if_discarded(engine, self.cn.player)
-            if error or analysis:
-                break
-            time.sleep(0.01)
-            wait_count += 1
-            if wait_count % 100 == 0:  # Log every 1 second
-                self.game.katrain.log(
-                    f"[HumanStyleStrategy] Still waiting for analysis results ({wait_count / 100:.1f}s)", OUTPUT_DEBUG
-                )
-            engine.check_alive(exception_if_dead=True)
+        # Wait for analysis to complete (aborting on discard/engine death/timeout)
+        self._spin_until(engine, self.cn.player, lambda: error or analysis is not None)
 
         self.game.katrain.log(
             f"[HumanStyleStrategy] Finished waiting for analysis, error={error}, analysis received={analysis is not None}",
@@ -1748,6 +1762,9 @@ def generate_ai_move(game: Game, ai_mode: str, ai_settings: Dict) -> Tuple[Optio
     game.katrain.log(f"Generating move using {strategy.__class__.__name__} (mode {ai_mode})", OUTPUT_DEBUG)
     try:
         move, ai_thoughts = strategy.generate_move()
+    except (EngineDiedException, AnalysisTimeoutException) as e:
+        game.katrain.log(f"Abandoning AI move: {e}", OUTPUT_ERROR)
+        return None, None
     except AnalysisDiscardedException as e:
         game.katrain.log(f"Discarding AI move: {e}", OUTPUT_DEBUG)
         return None, None

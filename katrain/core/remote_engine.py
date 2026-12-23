@@ -283,6 +283,8 @@ class RemoteKataGoEngine(KataGoEngine):
                 return
             self._reported_dead = True
             self.ws = None
+        # Reconnects were given up or never started: no results will arrive anymore.
+        self._fail_outstanding_queries(f"remote engine disconnected {os_error}".strip())
         self.on_error(
             i18n._("Remote KataGo engine disconnected").format(error=os_error),
             code="REMOTE-DISCONNECTED",
