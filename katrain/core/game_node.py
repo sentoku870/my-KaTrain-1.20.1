@@ -282,9 +282,13 @@ class GameNode(BaseGoNode["GameNode"]):
                     move_dict["order"] = ADDITIONAL_MOVE_ORDER  # old moves to end
             for move_analysis in analysis_json["moveInfos"]:
                 self.update_move_analysis(move_analysis, move_analysis["move"])
-            self.analysis["ownership"] = analysis_json.get("ownership")
-            self.analysis["policy"] = analysis_json.get("policy")
-            if not additional_moves and not region_of_interest:
+            # Auxiliary queries (avoid-moves alternatives, region of interest) must not clobber
+            # the node's primary analysis: their ownership/policy/root values are computed under
+            # search constraints and would pollute territory display, manual scoring and SGF saves.
+            is_primary_query = not additional_moves and not region_of_interest
+            if is_primary_query:
+                self.analysis["ownership"] = analysis_json.get("ownership")
+                self.analysis["policy"] = analysis_json.get("policy")
                 self.analysis["root"] = analysis_json["rootInfo"]
                 if self.parent and self.move:
                     analysis_json["rootInfo"]["pv"] = [self.move.gtp()] + (
@@ -293,8 +297,7 @@ class GameNode(BaseGoNode["GameNode"]):
                     self.parent.update_move_analysis(
                         analysis_json["rootInfo"], self.move.gtp()
                     )  # update analysis in parent for consistency
-            is_normal_query = refine_move is None and not additional_moves
-            self.analysis["completed"] = self.analysis["completed"] or (is_normal_query and not partial_result)
+            self.analysis["completed"] = self.analysis["completed"] or (is_primary_query and not partial_result)
 
     @property
     def ownership(self):
@@ -326,7 +329,8 @@ class GameNode(BaseGoNode["GameNode"]):
             return self.analysis["root"].get("scoreLead")
 
     def format_score(self, score=None):
-        score = score or self.score
+        if score is None:  # 0.0 (e.g. a drawn game) is a valid score, keep it
+            score = self.score
         if score is not None:
             leading_player = "B" if score >= 0 else "W"
             leading_player_color = i18n._(f"short color {leading_player}")
@@ -338,7 +342,8 @@ class GameNode(BaseGoNode["GameNode"]):
             return self.analysis["root"].get("winrate")
 
     def format_winrate(self, win_rate=None):
-        win_rate = win_rate or self.winrate
+        if win_rate is None:
+            win_rate = self.winrate
         if win_rate is not None:
             leading_player = "B" if win_rate > 0.5 else "W"
             leading_player_color = i18n._(f"short color {leading_player}")
@@ -479,8 +484,9 @@ class GameNode(BaseGoNode["GameNode"]):
         return sorted(
             [
                 {
-                    "pointsLost": self.player_sign(self.next_player) * (root_score - d["scoreLead"]),
-                    "relativePointsLost": self.player_sign(self.next_player) * (top_score_lead - d["scoreLead"]),
+                    # loss relative to the best move, so the best candidate is always 0 and
+                    # any alternative shows how many points it costs compared to playing best
+                    "pointsLost": self.player_sign(self.next_player) * (top_score_lead - d["scoreLead"]),
                     "winrateLost": self.player_sign(self.next_player) * (root_winrate - d["winrate"]),
                     **d,
                 }

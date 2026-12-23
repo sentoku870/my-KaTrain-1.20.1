@@ -687,8 +687,8 @@ class OwnershipBaseStrategy(AIStrategy):
 
         nearby_own_stones = sum(
             (move.coords[0] + dx, move.coords[1] + dy, self.cn.next_player) in stones_with_player
-            for dx in [-2, 0, 1, 2]
-            for dy in [-2 - 1, 0, 1, 2]
+            for dx in [-2, -1, 0, 1, 2]
+            for dy in [-2, -1, 0, 1, 2]
             if abs(dx) + abs(dy) <= 2  # allows clamps/jumps
         )
 
@@ -950,7 +950,7 @@ class SettleStonesStrategy(OwnershipBaseStrategy):
 
         # Sum the absolute ownership values of existing stones
         stone_ownership_values = [
-            abs(ownership_grid[s.coords[0]][s.coords[1]]) for s in self.game.stones if s.player == player
+            abs(ownership_grid[s.coords[1]][s.coords[0]]) for s in self.game.stones if s.player == player
         ]
         total_settledness = sum(stone_ownership_values)
 
