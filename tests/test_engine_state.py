@@ -1,12 +1,21 @@
 """Regression tests for engine error handling and shared-state locking."""
 
+import json
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from katrain.core.ai import STRATEGY_REGISTRY, AIStrategy, AnalysisDiscardedException, generate_ai_move
+from katrain.core.ai import (
+    STRATEGY_REGISTRY,
+    AIStrategy,
+    AnalysisDiscardedException,
+    AnalysisTimeoutException,
+    EngineDiedException,
+    generate_ai_move,
+)
 from katrain.core.base_katrain import KaTrainBase
 from katrain.core.engine import BaseEngine, KataGoEngine
 from katrain.core.game import BaseGame, Game, IllegalMoveException, Move
@@ -22,6 +31,35 @@ class MockEngine:
         pass
 
 
+def wait_until(pred, timeout=5.0, interval=0.02):
+    end = time.time() + timeout
+    while time.time() < end and not pred():
+        time.sleep(interval)
+    return pred()
+
+
+class FakeStdout:
+    def __init__(self, lines=()):
+        self.lines = list(lines)
+
+    def readline(self):
+        return self.lines.pop(0) if self.lines else b""
+
+
+class FakeProcess:
+    """A katago process stand-in: poll() returns exit_code (None = alive)."""
+
+    def __init__(self, lines=(), exit_code=None):
+        self.stdout = FakeStdout(lines)
+        self.exit_code = exit_code
+
+    def poll(self):
+        return self.exit_code
+
+    def terminate(self):
+        pass
+
+
 class StubEngine(KataGoEngine):
     """A KataGoEngine with the bookkeeping set up but no subprocess."""
 
@@ -31,7 +69,7 @@ class StubEngine(KataGoEngine):
         self.queries = {}
         self.ponder_query = None
         self.query_counter = 0
-        self.katago_process = None
+        self.katago_process = FakeProcess()
         self.base_priority = 0
         self.query_generation = 0
         self.write_queue = queue.Queue()
@@ -173,6 +211,7 @@ class FakeNode:
 
     def __init__(self):
         self.analysis_complete = False
+        self.analysis_failed = False
         self.player = "B"
         self.next_player = "W"
 
@@ -239,3 +278,164 @@ class TestDiscardedAnalysis:
 
         assert done.wait(timeout=5), "generate_ai_move kept waiting for analysis that was discarded"
         assert [(None, None)] == result
+
+
+class TestAnalysisErrorCallbacks:
+    """Every way a query can end without results must inform its waiter, or they wait forever."""
+
+    def test_no_results_informs_error_callback(self, katrain):
+        engine = StubEngine(katrain)
+        errors, results = [], []
+        engine.queries["QUERY:1"] = (lambda *a: results.append(a), errors.append, 0.0, None, None)
+        engine.katago_process = FakeProcess(
+            [json.dumps({"id": "QUERY:1", "noResults": True, "isDuringSearch": False}).encode()]
+        )
+        read_thread = threading.Thread(target=engine._analysis_read_thread, daemon=True)
+        read_thread.start()
+        try:
+            assert wait_until(lambda: errors and "QUERY:1" not in engine.queries), (
+                "a final noResults response never reached the error callback"
+            )
+            assert errors[0]["error"] == "noResults"
+            assert not results
+        finally:
+            engine.katago_process = None  # let the read thread exit
+            read_thread.join(timeout=5)
+
+    def test_error_response_informs_error_callback(self, katrain):
+        engine = StubEngine(katrain)
+        errors = []
+        engine.queries["QUERY:1"] = (None, errors.append, 0.0, None, None)
+        engine.katago_process = FakeProcess([json.dumps({"id": "QUERY:1", "error": "Illegal move"}).encode()])
+        read_thread = threading.Thread(target=engine._analysis_read_thread, daemon=True)
+        read_thread.start()
+        try:
+            assert wait_until(lambda: errors and "QUERY:1" not in engine.queries)
+            assert errors[0]["error"] == "Illegal move"
+        finally:
+            engine.katago_process = None
+            read_thread.join(timeout=5)
+
+    def test_terminate_query_with_notify_calls_error_callback(self, katrain):
+        engine = StubEngine(katrain)
+        errors = []
+        engine.queries["QUERY:1"] = (None, errors.append, 0.0, None, None)
+        engine.terminate_query("QUERY:1", notify_error=True)
+        assert errors == [{"error": "terminated"}]
+        assert "QUERY:1" not in engine.queries
+
+    def test_terminate_queries_notify_respects_node_filter(self, katrain):
+        engine = StubEngine(katrain)
+        errors = []
+        node_a, node_b = object(), object()
+        engine.queries["QUERY:1"] = (None, errors.append, 0.0, None, node_a)
+        engine.queries["QUERY:2"] = (None, errors.append, 0.0, None, node_b)
+        engine.terminate_queries(only_for_node=node_a, notify_error=True)
+        assert len(errors) == 1 and "QUERY:2" in engine.queries
+
+    def test_terminate_queries_without_notify_stays_silent(self, katrain):
+        engine = StubEngine(katrain)
+        errors = []
+        engine.queries["QUERY:1"] = (None, errors.append, 0.0, None, None)
+        engine.terminate_queries()  # e.g. on_new_game: generation bumps handle the waiters
+        assert errors == []
+        assert not engine.queries
+
+    def test_dead_engine_fails_outstanding_queries_once(self, katrain):
+        engine = StubEngine(katrain)
+        errors_a, errors_b = [], []
+        engine.queries["QUERY:1"] = (None, errors_a.append, 0.0, None, None)
+        engine.queries["QUERY:2"] = (None, errors_b.append, 0.0, None, None)
+        engine.katago_process = FakeProcess(exit_code=1)  # deliberate exit, no popup path
+        assert engine.check_alive(exception_if_dead=True) is False
+        assert len(errors_a) == 1 and len(errors_b) == 1
+        assert "error" in errors_a[0] and "error" in errors_b[0]
+        assert not engine.queries
+        engine.check_alive(exception_if_dead=True)  # idempotent: nothing left to fail
+        assert len(errors_a) == 1 and len(errors_b) == 1
+
+    def test_ae_position_informs_error_callback(self, katrain):
+        engine = StubEngine(katrain)
+        errors = []
+        ae_node = SimpleNamespace(nodes_from_root=[SimpleNamespace(moves=[], placements=[], clear_placements=["AE"])])
+        engine.request_analysis(ae_node, callback=lambda *a: None, error_callback=errors.append)
+        assert errors and "AE commands" in errors[0]["error"]
+
+    def test_ae_position_without_error_callback_does_not_raise(self, katrain):
+        engine = StubEngine(katrain)
+        ae_node = SimpleNamespace(nodes_from_root=[SimpleNamespace(moves=[], placements=[], clear_placements=["AE"])])
+        engine.request_analysis(ae_node, callback=lambda *a: None, error_callback=None)
+
+
+class TestFailedAnalysisState:
+    def test_set_analysis_error_marks_node_failed(self, katrain):
+        node = GameNode(properties={"SZ": 19})
+        assert not node.analysis_failed
+        node.set_analysis_error({"error": "boom"})
+        assert node.analysis_failed
+        assert node.analysis["error"] == "boom"
+        assert not node.analysis_complete
+        node.clear_analysis()
+        assert not node.analysis_failed
+
+    def test_set_analysis_error_accepts_plain_strings(self, katrain):
+        node = GameNode(properties={"SZ": 19})
+        node.set_analysis_error("terminated")
+        assert node.analysis_failed and node.analysis["error"] == "terminated"
+
+    def test_analyze_resets_failed_state(self, katrain):
+        root = GameNode(properties={"SZ": 19})
+        node = GameNode(parent=root, move=Move.from_gtp("D4", player="B"))
+        node.set_analysis_error({"error": "engine died"})
+        assert node.analysis_failed
+        node.analyze(MockEngine())
+        assert not node.analysis_failed
+
+    def test_analyze_registers_error_callback_for_normal_queries_only(self, katrain):
+        root = GameNode(properties={"SZ": 19})
+        node = GameNode(parent=root, move=Move.from_gtp("D4", player="B"))
+        engine = MockEngine()
+        engine.request_analysis = lambda n, **kw: setattr(n, "_last_error_cb", kw.get("error_callback"))
+        node.analyze(engine)
+        assert node._last_error_cb is not None
+        # auxiliary queries (sweep probes, alternatives, ROI) must keep the legacy silent behavior
+        node.analyze(engine, refine_move=Move.from_gtp("E5", player="W"))
+        assert node._last_error_cb is None
+        node.analyze(engine, find_alternatives="alternative")
+        assert node._last_error_cb is None
+        node.analyze(engine, region_of_interest=[0, 5, 0, 5])
+        assert node._last_error_cb is None
+
+
+class TestWaitLoopHardening:
+    """The AI wait loops must end on failure, engine death, and timeout -- not only on success."""
+
+    def test_wait_for_analysis_returns_when_node_analysis_failed(self, katrain):
+        _engine, strategy = TestDiscardedAnalysis.strategy(self, katrain)
+        strategy.cn.analysis_failed = True
+        done = threading.Event()
+        threading.Thread(target=lambda: (strategy.wait_for_analysis(), done.set()), daemon=True).start()
+        assert done.wait(timeout=5), "wait_for_analysis did not return on a terminally failed analysis"
+
+    def test_wait_for_analysis_raises_engine_died_exception(self, katrain):
+        engine, strategy = TestDiscardedAnalysis.strategy(self, katrain)
+        engine.katago_process = FakeProcess(exit_code=1)
+        with pytest.raises(EngineDiedException):
+            strategy.wait_for_analysis()
+        # and the exception is handled like a discard by the move generator
+        assert issubclass(EngineDiedException, AnalysisDiscardedException)
+
+    def test_spin_until_times_out(self, katrain):
+        engine, strategy = TestDiscardedAnalysis.strategy(self, katrain)
+        with pytest.raises(AnalysisTimeoutException):
+            strategy._spin_until(engine, "B", lambda: False, timeout=0.05)
+
+    def test_generate_ai_move_reports_engine_death(self, katrain, monkeypatch):
+        class DyingStrategy(AIStrategy):
+            def generate_move(self):
+                raise EngineDiedException("engine died mid-move")
+
+        engine = StubEngine(katrain)
+        strategy = DyingStrategy(FakeGame(katrain, engine, FakeNode()), {})
+        monkeypatch.setitem(STRATEGY_REGISTRY, "test:dying", DyingStrategy)
+        assert (None, None) == generate_ai_move(strategy.game, "test:dying", {})

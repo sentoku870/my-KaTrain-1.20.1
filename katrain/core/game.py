@@ -10,6 +10,7 @@ from pysgf import BaseGoGame, Move
 
 from katrain.core.constants import (
     OUTPUT_DEBUG,
+    OUTPUT_ERROR,
     OUTPUT_EXTRA_DEBUG,
     OUTPUT_INFO,
     PLAYER_AI,
@@ -583,7 +584,7 @@ class Game(BaseGame):
             self.katrain.pondering = False
             for e in set(self.engines.values()):
                 e.stop_pondering()
-                e.terminate_queries()
+                e.terminate_queries(notify_error=True)  # make sure waiters (AI/teaching) do not hang
             return
 
         engine = self.engines[cn.next_player]
@@ -704,10 +705,15 @@ class Game(BaseGame):
             node.set_analysis(result)
             analyze_and_play(node)
 
+        def set_error(node, error_json):
+            node.set_analysis_error(error_json)
+            self.katrain.log(f"Self-play stopped: analysis for move {node.depth} failed: {error_json}", OUTPUT_ERROR)
+
         def request_analysis_for_node(node):
             self.engines[node.player].request_analysis(
                 node,
                 callback=lambda result, _partial: set_analysis(node, result),
+                error_callback=lambda error_json: set_error(node, error_json),
                 priority=PRIORITY_DEFAULT,
                 analyze_fast=True,
                 extra_settings=engine_settings,

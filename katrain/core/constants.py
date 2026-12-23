@@ -29,6 +29,8 @@ PRIORITY_EXTRA_ANALYSIS = 100
 PRIORITY_DEFAULT = 1000  # new move, high pri
 PRIORITY_EXTRA_AI_QUERY = 10_000
 
+ANALYSIS_WAIT_TIMEOUT = 300  # s; generous upper bound for one query (max_time is 8s by default)
+
 PLAYER_HUMAN, PLAYER_AI = "player:human", "player:ai"
 PLAYER_TYPES = [PLAYER_HUMAN, PLAYER_AI]
 
