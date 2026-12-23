@@ -231,12 +231,16 @@ class KaTrainGui(Screen, KaTrainBase):
         self.log("Restarting engine", OUTPUT_INFO)
         self.controls.set_status(i18n._("restarting engine"), STATUS_INFO)
         old_engine = self.engine
+        # Notify waiters and mark in-flight analyses as failed so they are redone below.
+        old_engine.stop_pondering()
+        old_engine.terminate_queries(notify_error=True)
         old_engine.shutdown(finish=False)
         new_engine = make_engine(self, self.config("engine"))
         self.engine = new_engine
         self.game.engines = {"B": new_engine, "W": new_engine}
-        # old engine was possibly broken, so make sure we redo any failures
-        self.game.analyze_all_nodes(analyze_fast=True)
+        # old engine was possibly broken, so make sure we redo any failures --
+        # without discarding valid completed analyses of unchanged nodes
+        self.game.reanalyze_incomplete_nodes(analyze_fast=True)
         self.update_state()
 
     def update_gui(self, cn, redraw_board=False):
